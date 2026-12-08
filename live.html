@@ -249,7 +249,7 @@
 
 <script src="common.js?v=5"></script>
 <script>
-const APP_VERSION = 'v1.11';
+const APP_VERSION = 'v1.12';
 
 /* ---------- APIキー（3画面で共通。共通処理は common.js にあります） ---------- */
 (function(){
@@ -574,7 +574,8 @@ async function callGemini(base64){
 {"lines":[{"box":[上,左,下,右],"segs":[{"t":"漢字部分","r":"よみがな"},{"t":"ひらがな・カタカナ・記号など","r":null}]}]}
 
 ルール:
-- 文章を1行（または1つのまとまり）ごとに "lines" の1要素にする
+- 画像の中の1行ごとに "lines" の1要素にする。画像で行が変わるところ（行の終わり・見出し・箇条書きの1項目）は必ず別の要素にし、複数の行を1つにまとめない
+- 段落と段落のあいだに空いた行があるときは、そこに {"box":null,"segs":[]} を1つ入れる
 - "box" はその行が画像のどこにあるかを、画像の縦横をそれぞれ1000としたときの [上端,左端,下端,右端] の整数で示す
 - 各行の文字は先頭から順に区切り、漢字を含む部分には "r" にひらがなの読みを入れる
 - 送り仮名は分けて、漢字部分だけに読みを付ける（例：「読み」→ {"t":"読","r":"よ"},{"t":"み","r":null}）
@@ -670,7 +671,12 @@ async function callGemini(base64){
       if(start < 0 || end <= start) throw new Error('no json in response');
       const parsed = JSON.parse(text.slice(start, end + 1));
       if(!Array.isArray(parsed.lines)) throw new Error('no lines array');
-      return parsed.lines.filter(l => l && Array.isArray(l.segs) && l.segs.length);
+      /* 空いた行（段落の区切り）は segs が空のまま残し、結果パネルで1行あける */
+      const ls = parsed.lines.filter(l => l && Array.isArray(l.segs));
+      /* 先頭と末尾の空いた行は不要なので取り除く */
+      while(ls.length && !ls[0].segs.length) ls.shift();
+      while(ls.length && !ls[ls.length - 1].segs.length) ls.pop();
+      return ls;
     } catch(e){
       errors.push(model + ': 応答の解析に失敗（' + (e.message || '不明') + '）');
       continue;
@@ -747,15 +753,32 @@ function renderOverlay(imgW, imgH){
     chip.style.top = Math.max(0, Math.min(top, dispH - 20)) + 'px';
     chip.style.maxWidth = (dispW - 8) + 'px';
 
-    appendSegs(chip, line.segs);
+    if(!line.segs.length) continue;
+    appendSegs(chip, line.segs, false);
     layer.appendChild(chip);
   }
   layer.style.display = 'block';
 }
 
-function appendSegs(el, segs){
-  for(const s of segs){
-    if(!s || !s.t) continue;
+/* breakLines=true（結果パネル）：AIが文字の中に入れてきた改行も、そのまま改行として表示する
+   breakLines=false（映像に重ねるチップ）：チップは1行で出すので、改行は空白にする */
+function appendSegs(el, segs, breakLines){
+  for(const s0 of segs){
+    if(!s0 || typeof s0.t !== 'string' || !s0.t) continue;
+    /* 「\r\n」や、文字として返ってきた「\n」もふつうの改行にそろえる */
+    const t = s0.t.replace(/\\r\\n|\\n|\\r/g, '\n').replace(/\r\n?/g, '\n');
+    if(t.includes('\n')){
+      const parts = t.split('\n');
+      parts.forEach((part, i) => {
+        if(part) appendSegs(el, [{t: part, r: (s0.r && KANJI_RE.test(part)) ? s0.r : null}], breakLines);
+        if(i < parts.length - 1){
+          if(breakLines) el.appendChild(document.createElement('br'));
+          else el.appendChild(document.createTextNode(' '));
+        }
+      });
+      continue;
+    }
+    const s = {t, r: s0.r};
     if(s.r){
       const ruby = document.createElement('ruby');
       ruby.appendChild(document.createTextNode(s.t));
@@ -774,7 +797,7 @@ function renderResult(){
   el.innerHTML = '';
   lines.forEach((line, i) => {
     if(i > 0) el.appendChild(document.createElement('br'));
-    appendSegs(el, line.segs);
+    appendSegs(el, line.segs, true);
   });
   $('resultWrap').style.display = 'flex';
 }
@@ -787,7 +810,7 @@ $('btnSize').onclick = () => {
 
 $('btnCopy').onclick = async () => {
   const text = lines
-    .map(line => line.segs.map(s => s.r ? `${s.t}（${s.r}）` : s.t).join(''))
+    .map(line => line.segs.map(s => s && s.t ? (s.r ? `${s.t}（${s.r}）` : s.t) : '').join(''))
     .join('\n');
   try {
     await navigator.clipboard.writeText(text);
